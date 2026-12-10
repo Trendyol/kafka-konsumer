@@ -137,6 +137,7 @@ func (b *batchConsumer) startBatch() {
 	defer b.wg.Done()
 
 	flushTimer := time.NewTimer(b.messageGroupDuration)
+	stopAndDrainTimer(flushTimer)
 	defer flushTimer.Stop()
 
 	maximumMessageLimit := b.messageGroupLimit * b.concurrency
@@ -147,22 +148,14 @@ func (b *batchConsumer) startBatch() {
 	messageByteSize := 0
 
 	flushBatch := func(reason string) {
-		if len(messages) == 0 {
+		if len(commitMessages) == 0 {
 			return
 		}
 
+		stopAndDrainTimer(flushTimer)
 		b.consume(&messages, &commitMessages, &messageByteSize)
 
 		b.logger.Debugf("[batchConsumer] Flushed batch, reason=%s", reason)
-
-		// After flushing, we always reset the timer
-		// But first we need to stop it and drain any event that might be pending
-		if !flushTimer.Stop() {
-			drainTimer(flushTimer)
-		}
-
-		// Now reset to start a new "rolling" interval
-		flushTimer.Reset(b.messageGroupDuration)
 	}
 
 	for {
@@ -184,19 +177,19 @@ func (b *batchConsumer) startBatch() {
 				flushBatch("byte-size-limit")
 			}
 
-			messages = append(messages, msg.message)
+			first := len(commitMessages) == 0
+			if !msg.skipProcessing {
+				messages = append(messages, msg.message)
+			}
 			commitMessages = append(commitMessages, *msg.kafkaMessage)
 			messageByteSize += msgSize
 
 			// Check if there is an enough size in batch, if not flush it.
-			if len(messages) == maximumMessageLimit {
+			if len(commitMessages) == maximumMessageLimit {
 				flushBatch("message-count-limit")
-			} else {
-				// Rolling timer logic: reset the timer each time we get a new message
-				// Because we "stop" it, we might need to drain the channel
-				if !flushTimer.Stop() {
-					drainTimer(flushTimer)
-				}
+			} else if first || !msg.skipProcessing {
+				// Skip-only groups need a deadline, but skips must not extend it.
+				stopAndDrainTimer(flushTimer)
 				flushTimer.Reset(b.messageGroupDuration)
 			}
 		}
@@ -258,7 +251,7 @@ func chunkMessagesOptimized(allMessages []*Message, chunkSize int, chunkByteSize
 func (b *batchConsumer) consume(allMessages *[]*Message, commitMessages *[]kafka.Message, messageByteSizeLimit *int) {
 	chunks := chunkMessagesOptimized(*allMessages, b.messageGroupLimit, b.messageGroupByteSizeLimit)
 
-	if b.preBatchFn != nil {
+	if b.preBatchFn != nil && len(*allMessages) > 0 {
 		b.originalTimestamps = make(map[messageIdentity]time.Time, len(*allMessages))
 		for _, message := range *allMessages {
 			b.originalTimestamps[identityOf(message)] = message.Time

@@ -84,28 +84,21 @@ func (c *consumer) startBatch() {
 	defer c.wg.Done()
 
 	flushTimer := time.NewTimer(c.messageGroupDuration)
+	stopAndDrainTimer(flushTimer)
 	defer flushTimer.Stop()
 
 	messages := make([]*Message, 0, c.concurrency)
 	commitMessages := make([]kafka.Message, 0, c.concurrency)
 
 	flushBatch := func(reason string) {
-		if len(messages) == 0 {
+		if len(commitMessages) == 0 {
 			return
 		}
 
+		stopAndDrainTimer(flushTimer)
 		c.consume(&messages, &commitMessages)
 
 		c.logger.Debugf("[singleConsumer] Flushed batch, reason=%s", reason)
-
-		// After flushing, we always reset the timer
-		// But first we need to stop it and drain any event that might be pending
-		if !flushTimer.Stop() {
-			drainTimer(flushTimer)
-		}
-
-		// Now reset to start a new "rolling" interval
-		flushTimer.Reset(c.messageGroupDuration)
 	}
 
 	for {
@@ -120,17 +113,17 @@ func (c *consumer) startBatch() {
 				return
 			}
 
-			messages = append(messages, msg.message)
+			first := len(commitMessages) == 0
+			if !msg.skipProcessing {
+				messages = append(messages, msg.message)
+			}
 			commitMessages = append(commitMessages, *msg.kafkaMessage)
 
-			if len(messages) == c.concurrency {
+			if len(commitMessages) == c.concurrency {
 				flushBatch("message-count-limit")
-			} else {
-				// Rolling timer logic: reset the timer each time we get a new message
-				// Because we "stop" it, we might need to drain the channel
-				if !flushTimer.Stop() {
-					drainTimer(flushTimer)
-				}
+			} else if first || !msg.skipProcessing {
+				// Skip-only groups need a deadline, but skips must not extend it.
+				stopAndDrainTimer(flushTimer)
 				flushTimer.Reset(c.messageGroupDuration)
 			}
 		}

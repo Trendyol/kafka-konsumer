@@ -237,13 +237,9 @@ func (c *base) startConsume() {
 
 			if c.skipMessageByHeaderFn != nil && c.skipMessageByHeaderFn(m.Headers) {
 				c.logger.Debugf("Message is not processed. Header filter applied. Headers: %v", incomingMessage.message.Headers.Pretty())
-				if err = c.r.CommitMessages([]kafka.Message{*m}); err != nil {
-					c.logger.Errorf("Commit Error %s,", err.Error())
-				}
-				continue
-			}
-
-			if c.distributedTracingEnabled {
+				// Keep skipped offsets in the normal commit order.
+				incomingMessage.skipProcessing = true
+			} else if c.distributedTracingEnabled {
 				incomingMessage.message.Context = c.propagator.Extract(context.Background(), otelkafkakonsumer.NewMessageCarrier(m))
 			}
 
@@ -449,6 +445,12 @@ func (c *base) Stop() error {
 	})
 
 	return err
+}
+
+func stopAndDrainTimer(t *time.Timer) {
+	if !t.Stop() {
+		drainTimer(t)
+	}
 }
 
 func drainTimer(t *time.Timer) {

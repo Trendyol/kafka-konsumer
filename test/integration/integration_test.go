@@ -529,61 +529,133 @@ func Test_Should_Batch_Consume_With_PreBatch_Enabled(t *testing.T) {
 	}
 }
 
-func Test_Should_Skip_Message_When_Header_Filter_Given(t *testing.T) {
-	// Given
+func Test_Header_Skip_Should_Commit_After_Earlier_Message(t *testing.T) {
 	t.Parallel()
-	topic := "header-filter-topic"
-	consumerGroup := "header-filter-cg"
-	brokerAddress := "localhost:9092"
+	const broker = "localhost:9092"
+	const commitInterval = 50 * time.Millisecond
 
-	incomingMessage := []segmentio.Message{
-		{
-			Topic: topic,
-			Headers: []segmentio.Header{
-				{Key: "SkipMessage", Value: []byte("any")},
-			},
-			Key:   []byte("1"),
-			Value: []byte(`foo`),
-		},
-	}
+	for _, mode := range []string{"single", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			topic := fmt.Sprintf("header-skip-%s-%d", mode, time.Now().UnixNano())
+			conn, cleanUp := createTopicAndWriteMessages(t, topic, nil)
+			defer conn.Close()
+			defer cleanUp()
 
-	_, cleanUp := createTopicAndWriteMessages(t, topic, incomingMessage)
-	defer cleanUp()
-
-	consumeCh := make(chan struct{})
-	skipMessageCh := make(chan struct{})
-
-	consumerCfg := &kafka.ConsumerConfig{
-		Reader: kafka.ReaderConfig{Brokers: []string{brokerAddress}, Topic: topic, GroupID: consumerGroup},
-		SkipMessageByHeaderFn: func(header []kafka.Header) bool {
-			defer func() {
-				skipMessageCh <- struct{}{}
-			}()
-			for _, h := range header {
-				if h.Key == "SkipMessage" {
-					return true
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			filtered := make(chan struct{}, 1)
+			releaseCtx, release := context.WithCancel(context.Background())
+			defer release()
+			handled := make(chan int64, 2)
+			consume := func(message *kafka.Message) error {
+				handled <- message.Offset
+				<-releaseCtx.Done()
+				return nil
+			}
+			cfg := &kafka.ConsumerConfig{
+				Reader: kafka.ReaderConfig{
+					Brokers: []string{broker}, Topic: topic, GroupID: topic, StartOffset: segmentio.FirstOffset,
+				},
+				Concurrency:    1,
+				CommitInterval: commitInterval,
+				ConsumeFn:      consume,
+				SkipMessageByHeaderFn: func(headers []kafka.Header) bool {
+					if len(headers) == 1 && headers[0].Key == "SkipMessage" {
+						select {
+						case filtered <- struct{}{}:
+						default:
+						}
+						return true
+					}
+					return false
+				},
+			}
+			if mode == "batch" {
+				cfg.ConsumeFn = nil
+				cfg.BatchConfiguration = &kafka.BatchConfiguration{
+					MessageGroupLimit: 1,
+					BatchConsumeFn: func(messages []*kafka.Message) error {
+						return consume(messages[0])
+					},
 				}
 			}
-			return false
-		},
-		ConsumeFn: func(message *kafka.Message) error {
-			consumeCh <- struct{}{}
-			return nil
-		},
-	}
+			consumer, err := kafka.NewConsumer(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				release()
+				if err := consumer.Stop(); err != nil {
+					t.Error(err)
+				}
+			}()
+			consumer.Consume()
 
-	consumer, _ := kafka.NewConsumer(consumerCfg)
-	defer consumer.Stop()
+			if _, err := conn.WriteMessages(segmentio.Message{Key: []byte("normal")}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case offset := <-handled:
+				if offset != 0 {
+					t.Fatalf("normal handler received offset %d, want 0", offset)
+				}
+			case <-ctx.Done():
+				t.Fatal("normal record did not reach the handler")
+			}
+			if _, err := conn.WriteMessages(segmentio.Message{
+				Key:     []byte("skip"),
+				Headers: []segmentio.Header{{Key: "SkipMessage"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-filtered:
+			case <-ctx.Done():
+				t.Fatal("skipped record did not reach the header filter")
+			}
 
-	consumer.Consume()
+			client := &segmentio.Client{Addr: segmentio.TCP(broker), Timeout: time.Second}
+			fetchOffset := func() (int64, error) {
+				result, err := client.OffsetFetch(ctx, &segmentio.OffsetFetchRequest{
+					GroupID: topic, Topics: map[string][]int{topic: {0}},
+				})
+				if err != nil {
+					return -1, err
+				}
+				if result.Error != nil {
+					return -1, result.Error
+				}
+				if partitions := result.Topics[topic]; len(partitions) > 0 {
+					return partitions[0].CommittedOffset, partitions[0].Error
+				}
+				return -1, nil
+			}
+			ticker := time.NewTicker(commitInterval)
+			defer ticker.Stop()
+			for i := 0; i < 5; i++ {
+				<-ticker.C
+				offset, err := fetchOffset()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if offset > 0 {
+					t.Fatalf("broker committed %d while the earlier handler was blocked", offset)
+				}
+			}
 
-	// Then
-	<-skipMessageCh
-
-	select {
-	case <-consumeCh:
-		t.Fatal("Message must be skipped! consumeCh mustn't receive any value")
-	case <-time.After(1 * time.Second):
+			release()
+			if !assertEventually(t, func() bool {
+				offset, err := fetchOffset()
+				return err == nil && offset == 2
+			}, time.Second*3, commitInterval) {
+				t.Fatal("broker did not commit both records after the handler finished")
+			}
+			select {
+			case offset := <-handled:
+				t.Fatalf("handler received skipped offset %d", offset)
+			default:
+			}
+		})
 	}
 }
 
