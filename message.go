@@ -79,8 +79,9 @@ func (m *Message) valueSize() int {
 }
 
 type IncomingMessage struct {
-	kafkaMessage *kafka.Message
-	message      *Message
+	kafkaMessage   *kafka.Message
+	message        *Message
+	skipProcessing bool
 }
 
 func (m *Message) toKafkaMessage() kafka.Message {

@@ -26,6 +26,8 @@ type PreBatchFn func([]*Message) []*Message
 
 type ConsumeFn func(*Message) error
 
+// SkipMessageByHeaderFn returns true to skip processing a fetched record.
+// On the main consumer, the record's offset is committed in the normal processing order.
 type SkipMessageByHeaderFn func(header []kafka.Header) bool
 
 type DialConfig struct {
