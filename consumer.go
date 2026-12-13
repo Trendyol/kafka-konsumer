@@ -84,21 +84,30 @@ func (c *consumer) startBatch() {
 	defer c.wg.Done()
 
 	flushTimer := time.NewTimer(c.messageGroupDuration)
-	stopAndDrainTimer(flushTimer)
 	defer flushTimer.Stop()
 
 	messages := make([]*Message, 0, c.concurrency)
 	commitMessages := make([]kafka.Message, 0, c.concurrency)
+	skipped := skippedMessages{}
 
 	flushBatch := func(reason string) {
-		if len(commitMessages) == 0 {
+		if len(messages) == 0 && len(skipped) == 0 {
 			return
 		}
 
-		stopAndDrainTimer(flushTimer)
+		commitMessages = skipped.drainInto(commitMessages)
 		c.consume(&messages, &commitMessages)
 
 		c.logger.Debugf("[singleConsumer] Flushed batch, reason=%s", reason)
+
+		// After flushing, we always reset the timer
+		// But first we need to stop it and drain any event that might be pending
+		if !flushTimer.Stop() {
+			drainTimer(flushTimer)
+		}
+
+		// Now reset to start a new "rolling" interval
+		flushTimer.Reset(c.messageGroupDuration)
 	}
 
 	for {
@@ -113,17 +122,31 @@ func (c *consumer) startBatch() {
 				return
 			}
 
-			first := len(commitMessages) == 0
-			if !msg.skipProcessing {
-				messages = append(messages, msg.message)
+			if msg.skipProcessing {
+				// A skipped record is commit-only: it does not count toward the group limits,
+				// and it starts the flush deadline only when it opens a group, so that
+				// skip traffic cannot keep extending it.
+				if len(messages) == 0 && len(skipped) == 0 {
+					if !flushTimer.Stop() {
+						drainTimer(flushTimer)
+					}
+					flushTimer.Reset(c.messageGroupDuration)
+				}
+				skipped.add(msg.kafkaMessage)
+				continue
 			}
+
+			messages = append(messages, msg.message)
 			commitMessages = append(commitMessages, *msg.kafkaMessage)
 
-			if len(commitMessages) == c.concurrency {
+			if len(messages) == c.concurrency {
 				flushBatch("message-count-limit")
-			} else if first || !msg.skipProcessing {
-				// Skip-only groups need a deadline, but skips must not extend it.
-				stopAndDrainTimer(flushTimer)
+			} else {
+				// Rolling timer logic: reset the timer each time we get a new message
+				// Because we "stop" it, we might need to drain the channel
+				if !flushTimer.Stop() {
+					drainTimer(flushTimer)
+				}
 				flushTimer.Reset(c.messageGroupDuration)
 			}
 		}

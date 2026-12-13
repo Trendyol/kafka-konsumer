@@ -137,7 +137,6 @@ func (b *batchConsumer) startBatch() {
 	defer b.wg.Done()
 
 	flushTimer := time.NewTimer(b.messageGroupDuration)
-	stopAndDrainTimer(flushTimer)
 	defer flushTimer.Stop()
 
 	maximumMessageLimit := b.messageGroupLimit * b.concurrency
@@ -146,16 +145,26 @@ func (b *batchConsumer) startBatch() {
 	messages := make([]*Message, 0, maximumMessageLimit)
 	commitMessages := make([]kafka.Message, 0, maximumMessageLimit)
 	messageByteSize := 0
+	skipped := skippedMessages{}
 
 	flushBatch := func(reason string) {
-		if len(commitMessages) == 0 {
+		if len(messages) == 0 && len(skipped) == 0 {
 			return
 		}
 
-		stopAndDrainTimer(flushTimer)
+		commitMessages = skipped.drainInto(commitMessages)
 		b.consume(&messages, &commitMessages, &messageByteSize)
 
 		b.logger.Debugf("[batchConsumer] Flushed batch, reason=%s", reason)
+
+		// After flushing, we always reset the timer
+		// But first we need to stop it and drain any event that might be pending
+		if !flushTimer.Stop() {
+			drainTimer(flushTimer)
+		}
+
+		// Now reset to start a new "rolling" interval
+		flushTimer.Reset(b.messageGroupDuration)
 	}
 
 	for {
@@ -170,6 +179,20 @@ func (b *batchConsumer) startBatch() {
 				return
 			}
 
+			if msg.skipProcessing {
+				// A skipped record is commit-only: it does not count toward the group limits,
+				// and it starts the flush deadline only when it opens a group, so that
+				// skip traffic cannot keep extending it.
+				if len(messages) == 0 && len(skipped) == 0 {
+					if !flushTimer.Stop() {
+						drainTimer(flushTimer)
+					}
+					flushTimer.Reset(b.messageGroupDuration)
+				}
+				skipped.add(msg.kafkaMessage)
+				continue
+			}
+
 			msgSize := msg.message.TotalSize()
 
 			// Check if there is an enough byte in batch, if not flush it.
@@ -177,19 +200,19 @@ func (b *batchConsumer) startBatch() {
 				flushBatch("byte-size-limit")
 			}
 
-			first := len(commitMessages) == 0
-			if !msg.skipProcessing {
-				messages = append(messages, msg.message)
-			}
+			messages = append(messages, msg.message)
 			commitMessages = append(commitMessages, *msg.kafkaMessage)
 			messageByteSize += msgSize
 
 			// Check if there is an enough size in batch, if not flush it.
-			if len(commitMessages) == maximumMessageLimit {
+			if len(messages) == maximumMessageLimit {
 				flushBatch("message-count-limit")
-			} else if first || !msg.skipProcessing {
-				// Skip-only groups need a deadline, but skips must not extend it.
-				stopAndDrainTimer(flushTimer)
+			} else {
+				// Rolling timer logic: reset the timer each time we get a new message
+				// Because we "stop" it, we might need to drain the channel
+				if !flushTimer.Stop() {
+					drainTimer(flushTimer)
+				}
 				flushTimer.Reset(b.messageGroupDuration)
 			}
 		}

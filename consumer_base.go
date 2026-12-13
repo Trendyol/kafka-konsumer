@@ -447,15 +447,35 @@ func (c *base) Stop() error {
 	return err
 }
 
-func stopAndDrainTimer(t *time.Timer) {
-	if !t.Stop() {
-		drainTimer(t)
-	}
-}
-
 func drainTimer(t *time.Timer) {
 	select {
 	case <-t.C:
 	default:
 	}
+}
+
+type topicPartition struct {
+	topic     string
+	partition int
+}
+
+// skippedMessages holds the header-skipped records of the group being collected.
+// Only the last one per partition is kept: committing it covers the earlier ones,
+// so the buffer is bounded by the partition count however many records are skipped.
+type skippedMessages map[topicPartition]kafka.Message
+
+func (s skippedMessages) add(m *kafka.Message) {
+	key := topicPartition{topic: m.Topic, partition: m.Partition}
+	if last, ok := s[key]; !ok || m.Offset > last.Offset {
+		s[key] = *m
+	}
+}
+
+// drainInto appends the buffered records to commits and empties the buffer.
+func (s skippedMessages) drainInto(commits []kafka.Message) []kafka.Message {
+	for key := range s {
+		commits = append(commits, s[key])
+	}
+	clear(s)
+	return commits
 }
