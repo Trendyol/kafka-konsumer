@@ -145,12 +145,14 @@ func (b *batchConsumer) startBatch() {
 	messages := make([]*Message, 0, maximumMessageLimit)
 	commitMessages := make([]kafka.Message, 0, maximumMessageLimit)
 	messageByteSize := 0
+	skipped := skippedMessages{}
 
 	flushBatch := func(reason string) {
-		if len(messages) == 0 {
+		if len(messages) == 0 && len(skipped) == 0 {
 			return
 		}
 
+		commitMessages = skipped.drainInto(commitMessages)
 		b.consume(&messages, &commitMessages, &messageByteSize)
 
 		b.logger.Debugf("[batchConsumer] Flushed batch, reason=%s", reason)
@@ -175,6 +177,20 @@ func (b *batchConsumer) startBatch() {
 				close(b.batchConsumingStream)
 				close(b.messageProcessedStream)
 				return
+			}
+
+			if msg.skipProcessing {
+				// A skipped record is commit-only: it does not count toward the group limits,
+				// and it starts the flush deadline only when it opens a group, so that
+				// skip traffic cannot keep extending it.
+				if len(messages) == 0 && len(skipped) == 0 {
+					if !flushTimer.Stop() {
+						drainTimer(flushTimer)
+					}
+					flushTimer.Reset(b.messageGroupDuration)
+				}
+				skipped.add(msg.kafkaMessage)
+				continue
 			}
 
 			msgSize := msg.message.TotalSize()
@@ -258,7 +274,7 @@ func chunkMessagesOptimized(allMessages []*Message, chunkSize int, chunkByteSize
 func (b *batchConsumer) consume(allMessages *[]*Message, commitMessages *[]kafka.Message, messageByteSizeLimit *int) {
 	chunks := chunkMessagesOptimized(*allMessages, b.messageGroupLimit, b.messageGroupByteSizeLimit)
 
-	if b.preBatchFn != nil {
+	if b.preBatchFn != nil && len(*allMessages) > 0 {
 		b.originalTimestamps = make(map[messageIdentity]time.Time, len(*allMessages))
 		for _, message := range *allMessages {
 			b.originalTimestamps[identityOf(message)] = message.Time

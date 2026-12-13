@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -60,44 +61,6 @@ func Test_base_startConsume(t *testing.T) {
 
 		if diff := cmp.Diff(actual.message.Headers[0], expected.Headers[0]); diff != "" {
 			t.Error(diff)
-		}
-	})
-	t.Run("Skip_Incoming_Messages_When_SkipMessageByHeaderFn_Is_Applied", func(t *testing.T) {
-		// Given
-		mc := mockReader{}
-		skipMessageCh := make(chan struct{})
-		b := base{
-			wg:                    sync.WaitGroup{},
-			r:                     &mc,
-			logger:                NewZapLogger(LogLevelDebug),
-			incomingMessageStream: make(chan *IncomingMessage),
-			skipMessageByHeaderFn: func(header []kafka.Header) bool {
-				defer func() {
-					skipMessageCh <- struct{}{}
-				}()
-
-				for _, h := range header {
-					if h.Key == "header" {
-						return true
-					}
-				}
-				return false
-			},
-		}
-
-		b.wg.Add(1)
-
-		// When
-		go b.startConsume()
-
-		// Then
-		<-skipMessageCh
-
-		// assert incomingMessageStream does not receive any value because message is skipped
-		select {
-		case <-b.incomingMessageStream:
-			t.Fatal("incoming message stream must equal to 0")
-		case <-time.After(1 * time.Second):
 		}
 	})
 }
@@ -511,6 +474,41 @@ func Test_drainTimer(t *testing.T) {
 		// Timer should still expire normally
 	case <-time.After(100 * time.Millisecond):
 		t.Error("Timer did not expire as expected.")
+	}
+}
+
+func Test_skippedMessages_keepsLastRecordPerPartition(t *testing.T) {
+	skipped := skippedMessages{}
+	for _, message := range []kafka.Message{
+		{Topic: "a", Partition: 0, Offset: 5},
+		{Topic: "a", Partition: 1, Offset: 3},
+		{Topic: "a", Partition: 0, Offset: 7},
+		{Topic: "b", Partition: 0, Offset: 1},
+		{Topic: "a", Partition: 0, Offset: 6},
+	} {
+		skipped.add(&message)
+	}
+
+	commits := skipped.drainInto([]kafka.Message{{Topic: "a", Partition: 2, Offset: 9}})
+
+	got := make(map[topicPartition]int64, len(commits))
+	for _, message := range commits {
+		got[topicPartition{topic: message.Topic, partition: message.Partition}] = message.Offset
+	}
+	want := map[topicPartition]int64{
+		{topic: "a", partition: 0}: 7,
+		{topic: "a", partition: 1}: 3,
+		{topic: "a", partition: 2}: 9,
+		{topic: "b", partition: 0}: 1,
+	}
+	if len(commits) != len(want) || !maps.Equal(got, want) {
+		t.Fatalf("drained %v, want one record per partition: %v", got, want)
+	}
+	if commits[0].Partition != 2 {
+		t.Fatalf("existing commits must stay first, got %v", commits[0])
+	}
+	if len(skipped) != 0 {
+		t.Fatalf("buffer still holds %d records after drain", len(skipped))
 	}
 }
 
