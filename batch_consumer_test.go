@@ -487,6 +487,39 @@ func Test_batchConsumer_process_When_Reprocessing_Succeeds_And_Retry_Enabled_Sho
 	}
 }
 
+func Test_batchConsumer_process_When_Reprocessing_Succeeds_Should_Not_Count_Dead_Letter_Messages_As_Processed(t *testing.T) {
+	// Given
+	gotOnlyOneTimeException := true
+	mdlp := &mockDeadLetterProducer{}
+	bc := batchConsumer{
+		base: &base{
+			metric: &ConsumerMetric{}, transactionalRetry: true,
+			logger: NewZapLogger(LogLevelDebug), deadLetterProducer: mdlp,
+		},
+		consumeFn: func(_ []*Message) error {
+			if gotOnlyOneTimeException {
+				gotOnlyOneTimeException = false
+				return errors.New("simulate only one time exception")
+			}
+			return nil
+		},
+	}
+
+	// When
+	bc.process([]*Message{{SendDirectToDeadLetter: true}, {}, {}})
+
+	// Then
+	if mdlp.produceCalled != 1 {
+		t.Fatalf("dead letter producer must be called once, got %d", mdlp.produceCalled)
+	}
+	if bc.metric.totalUnprocessedMessagesCounter != 1 {
+		t.Fatalf("totalUnprocessedMessagesCounter must be 1, got %d", bc.metric.totalUnprocessedMessagesCounter)
+	}
+	if bc.metric.totalProcessedMessagesCounter != 2 {
+		t.Fatalf("totalProcessedMessagesCounter must be 2, got %d", bc.metric.totalProcessedMessagesCounter)
+	}
+}
+
 func Test_batchConsumer_Pause(t *testing.T) {
 	// Given
 	ctx, cancelFn := context.WithCancel(context.Background())
