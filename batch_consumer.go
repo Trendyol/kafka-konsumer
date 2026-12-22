@@ -309,6 +309,7 @@ func (b *batchConsumer) process(chunkMessages []*Message) {
 		b.metric.observeMessageQueueLatency(&Message{Topic: message.Topic, Time: timestamp}, b.consumerGroup, handlerStart)
 	}
 	consumeErr := b.consumeFn(chunkMessages)
+	deadLettered := 0
 
 	if consumeErr != nil {
 		// Handle SendDirectToDeadLetter messages first
@@ -333,6 +334,7 @@ func (b *batchConsumer) process(chunkMessages []*Message) {
 			}
 
 			b.metric.IncrementTotalUnprocessedMessagesCounter(int64(len(deadLetterMessages)))
+			deadLettered = len(deadLetterMessages)
 		}
 
 		// Process remaining messages with normal logic if any
@@ -375,6 +377,7 @@ func (b *batchConsumer) process(chunkMessages []*Message) {
 	}
 
 	if consumeErr == nil {
-		b.metric.IncrementTotalProcessedMessagesCounter(int64(len(chunkMessages)))
+		// dead-lettered messages were counted as unprocessed above
+		b.metric.IncrementTotalProcessedMessagesCounter(int64(len(chunkMessages) - deadLettered))
 	}
 }
