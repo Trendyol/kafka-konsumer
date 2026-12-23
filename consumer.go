@@ -88,12 +88,14 @@ func (c *consumer) startBatch() {
 
 	messages := make([]*Message, 0, c.concurrency)
 	commitMessages := make([]kafka.Message, 0, c.concurrency)
+	skipped := skippedMessages{}
 
 	flushBatch := func(reason string) {
-		if len(messages) == 0 {
+		if len(messages) == 0 && len(skipped) == 0 {
 			return
 		}
 
+		commitMessages = skipped.drainInto(commitMessages)
 		c.consume(&messages, &commitMessages)
 
 		c.logger.Debugf("[singleConsumer] Flushed batch, reason=%s", reason)
@@ -118,6 +120,20 @@ func (c *consumer) startBatch() {
 				close(c.singleConsumingStream)
 				close(c.messageProcessedStream)
 				return
+			}
+
+			if msg.skipProcessing {
+				// A skipped record is commit-only: it does not count toward the group limits,
+				// and it starts the flush deadline only when it opens a group, so that
+				// skip traffic cannot keep extending it.
+				if len(messages) == 0 && len(skipped) == 0 {
+					if !flushTimer.Stop() {
+						drainTimer(flushTimer)
+					}
+					flushTimer.Reset(c.messageGroupDuration)
+				}
+				skipped.add(msg.kafkaMessage)
+				continue
 			}
 
 			messages = append(messages, msg.message)
